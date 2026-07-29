@@ -11,6 +11,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { WebSocket } from 'ws';
 import { startMockHa, getFreePort, haClient } from './mock-ha.mjs';
+import { STATES, DASH_TEST } from './fixtures.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROXY = path.join(DIR, '..', 'ha_ws_trim_proxy.mjs');
@@ -41,9 +42,13 @@ function spawnProxy({ mock, dashPaths, port, extraEnv = {} }) {
   proc.stderr.on('data', onData);
   const waitForLog = (re, ms = 8000) => new Promise((resolve, reject) => {
     if (re.test(out)) return resolve(out);
-    const l = { re, resolve };
+    // Clear the reject timer on resolve: left running, a 40s timer pins the event loop for
+    // its full duration even after the wait succeeded, which silently added ~36s of dead
+    // idle to the suite. (Deliberately NOT unref'd — that would turn a missing log line into
+    // a hang instead of a clean timeout failure.)
+    const l = { re, resolve: (v) => { clearTimeout(t); resolve(v); } };
     listeners.push(l);
-    setTimeout(() => { const i = listeners.indexOf(l); if (i >= 0) { listeners.splice(i, 1); reject(new Error(`timeout waiting for ${re}\n--- proxy output ---\n${out}`)); } }, ms);
+    const t = setTimeout(() => { const i = listeners.indexOf(l); if (i >= 0) { listeners.splice(i, 1); reject(new Error(`timeout waiting for ${re}\n--- proxy output ---\n${out}`)); } }, ms);
   });
   return { proc, get out() { return out; }, waitForLog, kill: () => proc.kill() };
 }
@@ -215,13 +220,21 @@ describe('survives an HA restart', () => {
     // Freeze HA mid-upgrade so the proxy's client socket sits in the pre-101 window, where
     // http-proxy has not yet attached its own 'error' handler.
     mock.setHangUpgrades(true);
-    const sock = await rawUpgrade(port, '/api/camera_stream/ws');
-    await proxy.waitForLog(/ws upgrade passthrough -> HA: \/api\/camera_stream\/ws/);
-    sock.resetAndDestroy();          // RST -> read ECONNRESET on a socket with no listener
-    await delay(400);
-    assert.equal(proxy.proc.exitCode, null, `proxy died:\n${proxy.out}`);
-    assert.doesNotMatch(proxy.out, /Unhandled 'error' event/);
-    mock.setHangUpgrades(false);
+    try {
+      const sock = await rawUpgrade(port, '/api/camera_stream/ws');
+      await proxy.waitForLog(/ws upgrade passthrough -> HA: \/api\/camera_stream\/ws/);
+      sock.resetAndDestroy();        // RST -> read ECONNRESET on a socket with no listener
+      // Assert the per-socket handler in server.on('upgrade') is what caught it. Without
+      // this the test also passes on the process-wide guard alone, so it would not fail if
+      // the actual fix were deleted.
+      await proxy.waitForLog(/ws upgrade socket error \(\/api\/camera_stream\/ws\): .*ECONNRESET/);
+      // exitCode alone is not enough: a signal-kill (OOM, SIGSEGV) also leaves it null.
+      assert.equal(proxy.proc.exitCode, null, `proxy died:\n${proxy.out}`);
+      assert.equal(proxy.proc.signalCode, null, `proxy was killed by a signal:\n${proxy.out}`);
+      assert.doesNotMatch(proxy.out, /Unhandled 'error' event/);
+    } finally {
+      mock.setHangUpgrades(false);   // must not leak into the next test even if this one fails
+    }
   });
 
   it('stays up while HA is gone, then rebuilds when it returns', async () => {
@@ -245,6 +258,56 @@ describe('survives an HA restart', () => {
     await c.authed;
     const res = await c.rpc({ type: 'get_states' });
     assert.deepEqual(new Set(res.result.map((e) => e.entity_id)), new Set(TEST_DASH_ENTITIES));
+    c.close();
+  });
+});
+
+// A restarting HA does not come back all at once: it accepts a websocket and authenticates
+// well before lovelace serves configs or the state machine has finished loading. A rebuild
+// in that window comes back SHORT — and since no dashboard edit follows a restart, nothing
+// would ever rebuild it, so the kiosk would sit with "unavailable" cards indefinitely.
+describe('a half-started HA never shrinks the allowlist', () => {
+  let mock, proxy, port, haPort;
+  before(async () => {
+    haPort = await getFreePort();
+    mock = await startMockHa({ port: haPort, configs: { 'test-dash': DASH_TEST } });
+    port = await getFreePort();
+    proxy = spawnProxy({ mock, dashPaths: 'test-dash', port });
+    await proxy.waitForLog(/union allowlist for/);
+  });
+  after(async () => { proxy.kill(); await mock.close(); });
+
+  it('refuses to commit an allowlist when no dashboard config is available yet', async () => {
+    await mock.close();
+    // Back up enough to authenticate and answer get_states, but lovelace is not serving.
+    mock = await startMockHa({ port: haPort, configs: {} });
+    await proxy.waitForLog(/post-auth setup failed: no dashboard config available yet/, 40000);
+    // The previous allowlist is still served, so open dashboards keep working.
+    const c = haClient(`ws://127.0.0.1:${port}/api/websocket`);
+    await c.authed;
+    const res = await c.rpc({ type: 'get_states' });
+    assert.deepEqual(new Set(res.result.map((e) => e.entity_id)), new Set(TEST_DASH_ENTITIES));
+    c.close();
+  });
+
+  it('merges instead of replacing when the rebuild comes back short', async () => {
+    await mock.close();
+    // lovelace serves again, but the state machine is still filling: only two of the six
+    // dashboard entities exist yet. A replacing rebuild would drop the other four for good.
+    mock = await startMockHa({
+      port: haPort,
+      configs: { 'test-dash': DASH_TEST },
+      states: STATES.filter((s) => ['light.living_room', 'sensor.temperature'].includes(s.entity_id)),
+    });
+    await proxy.waitForLog(/allowlist recomputed \(reconnect\)/, 40000);
+    assert.doesNotMatch(proxy.out, /-removed:[^\n]*switch\.fan/);
+
+    const c = haClient(`ws://127.0.0.1:${port}/api/websocket`);
+    await c.authed;
+    c.send({ type: 'subscribe_entities' });
+    await delay(300);
+    const injected = new Set(mock.lastSubscribeEntities());
+    for (const e of TEST_DASH_ENTITIES) assert.ok(injected.has(e), `${e} is still allowlisted`);
     c.close();
   });
 });

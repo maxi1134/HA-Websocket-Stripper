@@ -42,7 +42,7 @@ const inAddon = !!process.env.SUPERVISOR_TOKEN;
 // Bump together with config.yaml `version`. Logged at boot so the add-on log shows exactly
 // which code is running — the only reliable way to tell a Rebuild actually picked up changes
 // (a local add-on bakes in whatever files are in the host's /addons folder, not GitHub).
-const VERSION = '0.2.2';
+const VERSION = '0.2.3';
 
 const toList = (v) => (Array.isArray(v) ? v : String(v ?? '').split(/[\n,]/))
   .map((s) => String(s).trim()).filter(Boolean);
@@ -105,8 +105,11 @@ function logThrottled(key, msg) {
 // killed the whole add-on (`throw er` / `read ECONNRESET`), turning an HA reboot into a
 // crash-restart loop. Transient network errnos are logged and swallowed; anything else is a
 // real bug and still exits loudly.
+// Socket-level errnos ONLY. DNS failures (ENOTFOUND/EAI_AGAIN) are deliberately excluded:
+// under host_network the internal `homeassistant`/`supervisor` names may genuinely not
+// resolve, and that misconfiguration should stay loud rather than be swallowed.
 const NET_ERRNOS = new Set(['ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
-  'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN', 'ERR_STREAM_WRITE_AFTER_END']);
+  'EHOSTUNREACH', 'ENETUNREACH', 'ENETDOWN']);
 const survivable = (e, what) => {
   if (!NET_ERRNOS.has(e?.code)) return false;
   logThrottled(`${what}:${e.code}`, `ignored ${what} (${e.code}): ${e.message}`);
@@ -171,13 +174,22 @@ async function buildAllow(rpc) {
   const realIds = states.map((s) => s.entity_id);
   const registries = await fetchRegistries(rpc);
   const union = new Set();
+  let failed = 0;
   for (const p of DASH_PATHS) {
     try {
       const cfg = await rpc({ type: 'lovelace/config', url_path: p });
       const set = allowlistFor(cfg, states, registries);
       log(`  ${p}: ${set.size} entities`);
       set.forEach((e) => union.add(e));
-    } catch (e) { log(`  ${p}: FAILED ${e.message}`); }
+    } catch (e) { failed++; log(`  ${p}: FAILED ${e.message}`); }
+  }
+  // A single dashboard failing is a config error (a typo'd url_path) and must not stop the
+  // others from being served. EVERY dashboard failing is something else: an HA that is up
+  // enough to authenticate but not yet to serve lovelace — precisely what a core restart
+  // looks like from here. Bail so the caller retries, rather than committing an empty
+  // allowlist that nothing would rebuild (no dashboard edit follows a restart).
+  if (DASH_PATHS.length && failed === DASH_PATHS.length) {
+    throw new Error(`no dashboard config available yet (all ${failed} failed) — HA not ready`);
   }
   const baseN = union.size;
   ALWAYS.forEach((r) => {
@@ -195,7 +207,14 @@ async function buildAllow(rpc) {
 // add-on log whether a dashboard edit's recompute actually picked up the entities you
 // expect. Remember: the new list only affects NEW ws connections — an already-open kiosk
 // page must be reloaded to use it.
-function applyAllow(next, why) {
+// `merge` unions with the current list instead of replacing it, and is used for the rebuild
+// after a reconnect. A core that has just restarted can answer with a partially-loaded state
+// machine, so the rebuild legitimately comes back SHORT — and since no dashboard edit follows
+// a restart, nothing would ever rebuild it, leaving cards permanently "unavailable". Over-
+// including is harmless here by design (see allowlistFor); under-including breaks cards. An
+// actual dashboard/registry edit still replaces, so removals take effect.
+function applyAllow(next, why, { merge = false } = {}) {
+  if (merge) next = new Set([...ALLOW, ...next]);
   const added = [...next].filter((e) => !ALLOW.has(e)).sort();
   const removed = [...ALLOW].filter((e) => !next.has(e)).sort();
   ALLOW = next;
@@ -220,9 +239,14 @@ function startController() {
     let settled = false;
     let backoff = 1000;
     let recomputeTimer = null;
+    let attempts = 0;
 
     const connect = () => {
-      const ws = new WebSocket(ALLOW_WS_URL); let id = 1; const pending = {}; let gone = false;
+      // handshakeTimeout: an HA that WEDGES mid-restart (accepts the TCP connection, never
+      // completes the ws handshake) would otherwise never fire 'close' or 'error', so nothing
+      // would ever schedule a reconnect and the add-on would sit at 503 forever looking healthy.
+      const ws = new WebSocket(ALLOW_WS_URL, { handshakeTimeout: 15000 });
+      let id = 1; const pending = {}; let gone = false;
       const rpc = (o) => { o.id = id++; return new Promise((res, rej) => { pending[o.id] = [res, rej]; ws.send(JSON.stringify(o)); }); };
 
       // Debounce bursts of edits (the editor can fire several saves) into one rebuild.
@@ -241,18 +265,21 @@ function startController() {
         let m; try { m = JSON.parse(raw.toString()); } catch { return; }
         if (m.type === 'auth_required') return ws.send(JSON.stringify({ type: 'auth', access_token: ALLOW_TOKEN }));
         // A bad token is a config error, not a transient one — but exiting would just hand the
-        // Supervisor a restart loop, so say so loudly and keep retrying (backoff caps at 30s).
+        // Supervisor a restart loop, so say so loudly and keep retrying. Retry SLOWLY though:
+        // in dev mode the control ws authenticates against HA directly, and a failed auth
+        // every few seconds would walk into HA's login_attempts_threshold / ip_ban.
         if (m.type === 'auth_invalid') {
           logThrottled('auth_invalid', `ERROR: HA rejected the token (auth_invalid) — check the add-on's ${inAddon ? 'homeassistant_api permission' : 'HA_TOKEN'}`);
+          backoff = Math.max(backoff, 60000);
           try { ws.close(); } catch {}
           return;
         }
         if (m.type === 'auth_ok') {
           try {
-            backoff = 1000;
+            backoff = 1000; attempts = 0;
             const next = await buildAllow(rpc);
             if (!settled) { ALLOW = next; settled = true; ALLOW_READY = true; resolve(ALLOW); }
-            else applyAllow(next, 'recomputed (reconnect)');
+            else applyAllow(next, 'recomputed (reconnect)', { merge: true });
             // lovelace_updated -> a dashboard's cards changed. The *_registry_updated
             // events -> a device moved area, a label was (un)assigned, etc., which can
             // change what an area/label/device/integration auto-entities filter resolves
@@ -283,6 +310,14 @@ function startController() {
         Object.values(pending).forEach(([, rej]) => rej(new Error('control ws closed')));
         const state = settled ? `serving last allowlist: ${ALLOW.size}` : 'waiting for HA to come up';
         logThrottled('ctrl-down', `control ws down; reconnecting in ${backoff}ms (${state})`);
+        // Never exiting means a genuine misconfiguration (a host that doesn't resolve, a
+        // wrong ha_base) now looks like a healthy add-on that is merely waiting. Say the
+        // quiet part out loud once we've clearly waited longer than a restart would take.
+        if (!settled && ++attempts === 6) {
+          log(`WARNING: still no allowlist after ${attempts} attempts to reach ${ALLOW_WS_URL}.`);
+          log('  If HA is actually running, this add-on may not be able to resolve that name');
+          log('  (common under host_network) — pin it with the `ha_base` / `allow_ws_url` options.');
+        }
         setTimeout(connect, backoff);
         backoff = Math.min(backoff * 2, 30000);
       };
@@ -339,8 +374,12 @@ server.on('upgrade', (req, socket, head) => {
     // heals by itself once HA is back.
     if (STRIP && !ALLOW_READY) {
       logThrottled('not-ready', 'refusing /api/websocket: allowlist not built yet (waiting for HA)');
-      try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n'); } catch {}
-      return socket.destroy();
+      // end(), not write()+destroy(): destroy() gives no flush guarantee, so the 503 could be
+      // discarded and the client would see a bare connection drop instead.
+      try {
+        socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      } catch { socket.destroy(); }
+      return;
     }
     wss.handleUpgrade(req, socket, head, (browserWs) => bridge(browserWs));
   } else {
@@ -434,8 +473,10 @@ server.on('error', (e) => {
   logThrottled(`server:${e.code || e.message}`, `server error ${e.message}`);
 });
 
-startController().then((set) => {
-  ALLOW = set;
-  ALLOW_READY = true;
-  log(`union allowlist for [${DASH_PATHS.join(', ')}]: ${ALLOW.size} entities (strip_entities=${STRIP})`);
-});
+// ALLOW / ALLOW_READY are already set at the point the first allowlist is built, so this only
+// logs. The catch is not dead code: connect() runs synchronously inside the promise executor,
+// so a malformed `allow_ws_url` throws `Invalid URL` right here — a config error worth dying
+// on, but with a message rather than a raw stack.
+startController()
+  .then(() => log(`union allowlist for [${DASH_PATHS.join(', ')}]: ${ALLOW.size} entities (strip_entities=${STRIP})`))
+  .catch((e) => { console.error('fatal: cannot start the control connection:', e.message); process.exit(2); });

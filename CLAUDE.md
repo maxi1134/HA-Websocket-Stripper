@@ -117,8 +117,23 @@ HA_TOKEN="<token>" HA_BASE="http://homeassistant.mgmt:8123" \
   allowlist exists, and `/api/websocket` upgrades are refused with 503 until `ALLOW_READY`
   (injecting an *empty* allowlist would show every card unavailable until a manual reload).
   There's also a process-level `uncaughtException`/`unhandledRejection` guard that swallows
-  network errnos only. Covered by the "survives an HA restart" / "boots while HA is still
-  down" tests, which drive a real reset (`resetAndDestroy`) through the proxy.
+  socket errnos only — deliberately NOT DNS ones, so an unresolvable `homeassistant` stays
+  loud. Covered by the "survives an HA restart" / "boots while HA is still down" tests, which
+  drive a real reset (`resetAndDestroy`) through the proxy.
+- **A restarting HA comes back in stages (0.2.3) — this is the subtle half.** Core answers
+  `auth_ok` + `get_states` before lovelace serves configs and before the state machine has
+  finished loading, so a reconnect rebuild legitimately returns a SHORT allowlist. Nothing
+  would ever fix it up (no dashboard edit follows a restart), so cards would sit
+  "unavailable" forever. Hence: the reconnect rebuild `merge`s with the previous allowlist
+  instead of replacing it (an actual edit event still replaces), and `buildAllow()` throws
+  when EVERY dashboard config fails so the caller retries. One dashboard failing must still
+  be tolerated — that's a typo'd `url_path`. Covered by "a half-started HA never shrinks the
+  allowlist".
+- **Test-harness invariants worth keeping:** the mock's `close()` must destroy every accepted
+  socket (`state.sockets`), not just the ws/upgrade bookkeeping — `server.close()` waits on
+  connections nothing else tracks and hangs forever instead of failing. And `waitForLog` must
+  clear its reject timer on success (but must NOT unref it — that converts a missing log line
+  into a hang rather than a clean failure).
 - **Registries (entity/device/area) are not trimmed** yet — they pass through full. If
   load is still heavy after entity trimming, trimming/caching these is the next lever.
 - **Reachability:** the add-on must resolve `http://homeassistant:8123`. `host_network: true`

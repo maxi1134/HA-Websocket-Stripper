@@ -39,6 +39,7 @@ export async function startMockHa({ configs = DEFAULT_CONFIGS, states = STATES, 
     lastSubscribeEntities: null,
     hangUpgrades: false,       // accept the TCP connection, never answer the upgrade
     rawUpgrades: new Set(),
+    sockets: new Set(),        // EVERY accepted socket, so close() can't hang (see close())
   };
 
   const server = http.createServer((req, res) => {
@@ -48,6 +49,8 @@ export async function startMockHa({ configs = DEFAULT_CONFIGS, states = STATES, 
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('MOCK_HA_BODY ' + req.url);
   });
+
+  server.on('connection', (s) => { state.sockets.add(s); s.on('close', () => state.sockets.delete(s)); });
 
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
@@ -128,9 +131,15 @@ export async function startMockHa({ configs = DEFAULT_CONFIGS, states = STATES, 
     setHangUpgrades(v) { state.hangUpgrades = v; },
     // Go away the way a real restart does: stop accepting AND drop every open socket, so the
     // proxy sees resets rather than a graceful shutdown.
+    // Destroy from state.sockets, not just the ws/upgrade bookkeeping: server.close() waits
+    // for EVERY accepted connection, including ones no other set tracks (keep-alive HTTP
+    // sockets, the echo ws used for the passthrough test, an upgrade left hanging). Missing
+    // one makes close() hang forever instead of failing, which is a very expensive way to
+    // find out about it.
     close() {
       for (const c of state.conns) { try { c.ws.terminate(); } catch {} }
       for (const s of state.rawUpgrades) { try { s.destroy(); } catch {} }
+      for (const s of state.sockets) { try { s.destroy(); } catch {} }
       return new Promise((res) => server.close(res));
     },
   };
