@@ -108,6 +108,17 @@ HA_TOKEN="<token>" HA_BASE="http://homeassistant.mgmt:8123" \
   **reloaded** to pick up newly-added entities (the add-on itself doesn't restart). Adding a
   whole new dashboard to the `dashboards` option still needs a restart (options are read at
   boot). If the control ws can't reconnect, the proxy keeps serving the last-known allowlist.
+- **HA restarts are survivable as of 0.2.2 — don't regress this.** Three things kept the
+  add-on alive: (1) the `server.on('upgrade')` handler attaches its own `socket.on('error')`,
+  because `http-proxy` only attaches one *after* HA answers 101 and a reset in that window
+  was an unhandled `'error'` event that killed the process; (2) `startController()` never
+  rejects — a pre-first-allowlist failure retries with backoff instead of `process.exit(2)`,
+  which the Supervisor turned into a ~300ms crash loop; (3) the server `listen()`s before the
+  allowlist exists, and `/api/websocket` upgrades are refused with 503 until `ALLOW_READY`
+  (injecting an *empty* allowlist would show every card unavailable until a manual reload).
+  There's also a process-level `uncaughtException`/`unhandledRejection` guard that swallows
+  network errnos only. Covered by the "survives an HA restart" / "boots while HA is still
+  down" tests, which drive a real reset (`resetAndDestroy`) through the proxy.
 - **Registries (entity/device/area) are not trimmed** yet — they pass through full. If
   load is still heavy after entity trimming, trimming/caching these is the next lever.
 - **Reachability:** the add-on must resolve `http://homeassistant:8123`. `host_network: true`
