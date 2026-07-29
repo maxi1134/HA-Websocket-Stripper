@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.2 — 2026-07-29
+
+**Survive a Home Assistant restart.** Rebooting HA killed the add-on and left it in a
+crash-restart loop that never recovered on its own. Three separate causes:
+
+- **Unhandled socket error on an in-flight ws upgrade.** A raw upgrade socket arrives with
+  no `'error'` listener, and `http-proxy` only attaches one after HA answers `101`. When HA
+  goes down it resets every in-flight stream at once (camera / Assist sockets), and a reset
+  in that window reached Node as an unhandled `'error'` event — `throw er` /
+  `read ECONNRESET` — taking the whole process down. The upgrade handler now claims the
+  socket's errors first, and network errnos anywhere else are caught process-wide instead of
+  being fatal.
+- **`process.exit(2)` when the first allowlist couldn't be built.** The add-on and HA core
+  restart together, and core takes minutes to answer, so the restarted add-on exited within
+  ~300 ms — over and over, until the Supervisor gave up. The control connection now retries
+  with the same backoff it already used for later drops, and never exits for a transient
+  failure. A bad token is reported loudly and retried rather than crash-looped.
+- **The proxy now listens before HA is reachable**, so it is already serving the moment core
+  comes up. Until the first allowlist exists, `/api/websocket` upgrades are refused with a
+  `503` (the frontend retries on its own) rather than answered with an *empty* allowlist,
+  which would have shown every card as "unavailable" until a manual kiosk reload.
+
+Also: repeated failures are collapsed in the log (one line, then a periodic count) instead of
+flooding hundreds of identical `ECONNREFUSED` lines per second while HA is down.
+
 ## 0.2.1 — 2026-07-19
 
 - Remove the inert `ports:` / `ports_description` mapping from `config.yaml`. Under

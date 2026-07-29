@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import { WebSocket } from 'ws';
 import { startMockHa, getFreePort, haClient } from './mock-ha.mjs';
 
@@ -56,6 +57,21 @@ function httpGet(url, headers = {}) {
   });
 }
 
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Raw (non-ws-library) upgrade request, so the test controls exactly how the socket dies.
+function rawUpgrade(port, path) {
+  const sock = net.connect(port, '127.0.0.1');
+  return new Promise((resolve, reject) => {
+    sock.on('error', reject);
+    sock.on('connect', () => {
+      sock.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\n` +
+        'Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n');
+      resolve(sock);
+    });
+  });
+}
+
 describe('proxy integration (strip on)', () => {
   let mock, proxy, port;
   // test-dash: 6 explicit/text-scanned ids. auto-dash: a label:1st_floor filter that the
@@ -66,7 +82,9 @@ describe('proxy integration (strip on)', () => {
     mock = await startMockHa();
     port = await getFreePort();
     proxy = spawnProxy({ mock, dashPaths: 'test-dash,auto-dash', port });
-    await proxy.waitForLog(/HA trim-proxy listening on/);
+    // The proxy now listens BEFORE the allowlist exists, so "listening" no longer means
+    // ready — the allowlist line is the real ready signal.
+    await proxy.waitForLog(/union allowlist for/);
   });
   after(async () => { proxy.kill(); await mock.close(); });
 
@@ -148,7 +166,9 @@ describe('live allowlist rebuild on lovelace_updated', () => {
     mock = await startMockHa();
     port = await getFreePort();
     proxy = spawnProxy({ mock, dashPaths: 'test-dash', port });
-    await proxy.waitForLog(/HA trim-proxy listening on/);
+    // The proxy now listens BEFORE the allowlist exists, so "listening" no longer means
+    // ready — the allowlist line is the real ready signal.
+    await proxy.waitForLog(/union allowlist for/);
   });
   after(async () => { proxy.kill(); await mock.close(); });
 
@@ -170,6 +190,92 @@ describe('live allowlist rebuild on lovelace_updated', () => {
     c.send({ type: 'subscribe_entities' });
     await new Promise((r) => setTimeout(r, 300));
     assert.ok(mock.lastSubscribeEntities().includes('light.decoy'));
+    c.close();
+  });
+});
+
+// Regression tests for the HA-reboot crash: the add-on used to die outright when HA went
+// away (unhandled socket 'error' on an in-flight ws upgrade), and on restart it exited 2 if
+// HA wasn't back yet — a Supervisor crash-restart loop that never recovered on its own.
+const TEST_DASH_ENTITIES = ['light.living_room', 'sensor.temperature', 'camera.front',
+  'binary_sensor.front_door', 'sensor.humidity', 'switch.fan'];
+
+describe('survives an HA restart', () => {
+  let mock, proxy, port, haPort;
+  before(async () => {
+    haPort = await getFreePort();
+    mock = await startMockHa({ port: haPort });
+    port = await getFreePort();
+    proxy = spawnProxy({ mock, dashPaths: 'test-dash', port });
+    await proxy.waitForLog(/union allowlist for/);
+  });
+  after(async () => { proxy.kill(); await mock.close(); });
+
+  it('does not crash on a client reset while HA has not answered an upgrade', async () => {
+    // Freeze HA mid-upgrade so the proxy's client socket sits in the pre-101 window, where
+    // http-proxy has not yet attached its own 'error' handler.
+    mock.setHangUpgrades(true);
+    const sock = await rawUpgrade(port, '/api/camera_stream/ws');
+    await proxy.waitForLog(/ws upgrade passthrough -> HA: \/api\/camera_stream\/ws/);
+    sock.resetAndDestroy();          // RST -> read ECONNRESET on a socket with no listener
+    await delay(400);
+    assert.equal(proxy.proc.exitCode, null, `proxy died:\n${proxy.out}`);
+    assert.doesNotMatch(proxy.out, /Unhandled 'error' event/);
+    mock.setHangUpgrades(false);
+  });
+
+  it('stays up while HA is gone, then rebuilds when it returns', async () => {
+    await mock.close();                                    // HA reboots
+    // Traffic keeps arriving while HA is down — none of it may take the proxy with it.
+    const outage = await httpGet(`http://127.0.0.1:${port}/during-outage`);
+    assert.equal(outage.status, 502, 'HTTP degrades to 502 rather than killing the proxy');
+    const dead = await rawUpgrade(port, '/api/camera_stream/ws');
+    await delay(200); dead.resetAndDestroy();
+    const browser = new WebSocket(`ws://127.0.0.1:${port}/api/websocket`);
+    browser.on('error', () => {});
+    await delay(300);
+    assert.equal(proxy.proc.exitCode, null, `proxy died during the outage:\n${proxy.out}`);
+
+    mock = await startMockHa({ port: haPort });            // HA is back on the same address
+    await proxy.waitForLog(/allowlist recomputed \(reconnect\)/, 40000);
+    assert.equal(proxy.proc.exitCode, null);
+
+    // ...and it is trimming again, with no restart and no reconfiguration.
+    const c = haClient(`ws://127.0.0.1:${port}/api/websocket`);
+    await c.authed;
+    const res = await c.rpc({ type: 'get_states' });
+    assert.deepEqual(new Set(res.result.map((e) => e.entity_id)), new Set(TEST_DASH_ENTITIES));
+    c.close();
+  });
+});
+
+describe('boots while HA is still down', () => {
+  let mock, proxy, port, haPort;
+  after(async () => { proxy?.kill(); await mock?.close(); });
+
+  it('waits for HA instead of exiting, then serves once it comes up', async () => {
+    haPort = await getFreePort();
+    port = await getFreePort();
+    // Nothing is listening on haPort yet — the host-boot case where the add-on starts before
+    // HA core does. 0.2.1 logged "failed to compute allowlist" and exited 2 right here.
+    proxy = spawnProxy({ mock: { base: `http://127.0.0.1:${haPort}` }, dashPaths: 'test-dash', port });
+    await proxy.waitForLog(/waiting for HA to come up/);
+    assert.equal(proxy.proc.exitCode, null, 'proxy stayed up while HA was down');
+    assert.doesNotMatch(proxy.out, /failed to compute allowlist/);
+
+    // It is already listening, and refuses /api/websocket rather than handing the frontend
+    // an empty allowlist (which would show every card as unavailable until a manual reload).
+    const sock = await rawUpgrade(port, '/api/websocket');
+    const head = await new Promise((res) => sock.on('data', (b) => res(b.toString())));
+    assert.match(head, /^HTTP\/1\.1 503/);
+    sock.destroy();
+
+    mock = await startMockHa({ port: haPort });
+    await proxy.waitForLog(/union allowlist for/, 40000);
+    const c = haClient(`ws://127.0.0.1:${port}/api/websocket`);
+    await c.authed;
+    const res = await c.rpc({ type: 'get_states' });
+    assert.deepEqual(new Set(res.result.map((e) => e.entity_id)), new Set(TEST_DASH_ENTITIES));
     c.close();
   });
 });
