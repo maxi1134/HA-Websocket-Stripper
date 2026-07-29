@@ -312,6 +312,39 @@ describe('a half-started HA never shrinks the allowlist', () => {
   });
 });
 
+// The failure mode that turned a misconfiguration into an OOM crash-loop on a real instance:
+// the add-on shipped the author's own dashboards as defaults, so a fresh install resolved
+// NOTHING. An empty allowlist is not a harmless no-op — HA reads
+// `set(msg["entity_ids"]) or None`, so an empty entity_ids means *no filter*, and the proxy
+// dutifully relayed all ~3,600 entities until it hit the 2GB heap limit.
+describe('an empty allowlist is never forwarded as "no filter"', () => {
+  let mock, proxy, port;
+  before(async () => {
+    mock = await startMockHa();
+    port = await getFreePort();
+    // Dashboards that don't exist on this instance — exactly the shipped-defaults case.
+    proxy = spawnProxy({ mock, dashPaths: 'someone-elses-dash,also-missing', port });
+    await proxy.waitForLog(/no dashboard config available yet/);
+  });
+  after(async () => { proxy.kill(); await mock.close(); });
+
+  it('refuses the websocket instead of subscribing to every entity', async () => {
+    mock.state.lastSubscribeEntities = 'NOT_CALLED';
+    const sock = await rawUpgrade(port, '/api/websocket');
+    const head = await new Promise((res) => sock.on('data', (b) => res(b.toString())));
+    assert.match(head, /^HTTP\/1\.1 503/);
+    sock.destroy();
+    await delay(200);
+    assert.equal(mock.state.lastSubscribeEntities, 'NOT_CALLED',
+      'no subscribe_entities may reach HA while the allowlist is empty');
+  });
+
+  it('logs the dashboards that DO exist, so the misconfiguration is self-diagnosing', () => {
+    assert.match(proxy.out, /dashboards on this HA: lovelace, test-dash, auto-dash/);
+    assert.match(proxy.out, /set the `dashboards` option/);
+  });
+});
+
 describe('boots while HA is still down', () => {
   let mock, proxy, port, haPort;
   after(async () => { proxy?.kill(); await mock?.close(); });

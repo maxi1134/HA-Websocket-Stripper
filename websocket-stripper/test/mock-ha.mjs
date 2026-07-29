@@ -90,6 +90,8 @@ export async function startMockHa({ configs = DEFAULT_CONFIGS, states = STATES, 
           if (!cfg) return ws.send(JSON.stringify({ id: m.id, type: 'result', success: false, error: { code: 'not_found', message: m.url_path } }));
           return ok(cfg);
         }
+        case 'lovelace/dashboards/list':
+          return ok(Object.keys(configs).map((url_path) => ({ id: url_path, url_path, title: url_path })));
         case 'subscribe_events':
           conn.eventSubs.set(m.event_type, m.id);
           return ok(null);

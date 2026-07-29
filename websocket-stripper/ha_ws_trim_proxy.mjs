@@ -74,9 +74,15 @@ const ALWAYS = parseRules(OPT.always_forward ?? process.env.ALWAYS_FORWARD);
 const NEVER = parseRules(OPT.never_forward ?? process.env.NEVER_FORWARD);
 const matchesAny = (rules, id) => rules.some((r) => (r.re ? r.re.test(id) : r.literal === id));
 
-if (!ALLOW_TOKEN || !DASH_PATHS.length) {
-  console.error('ERROR: need a token (SUPERVISOR_TOKEN / HA_TOKEN / ALLOW_TOKEN) and at least one dashboard.');
+if (!ALLOW_TOKEN) {
+  console.error('ERROR: need a token (SUPERVISOR_TOKEN / HA_TOKEN / ALLOW_TOKEN).');
   process.exit(1);
+}
+// No dashboards is a config error, but exiting would just hand the Supervisor a restart loop
+// (and a fresh install starts here). Stay up and say what to set; with an empty allowlist the
+// upgrade gate refuses /api/websocket, so we never fall back to relaying the firehose.
+if (!DASH_PATHS.length) {
+  console.error('ERROR: no dashboards configured — set the `dashboards` option to your dashboard url_path values (Settings -> Dashboards). Until then /api/websocket is refused.');
 }
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -168,6 +174,22 @@ async function fetchRegistries(rpc) {
   return { areas, devices, entities, labels };
 }
 
+// When a dashboard can't be fetched, the single most useful thing to print is the list of
+// url_paths that DO exist — otherwise the log just repeats `config_not_found` forever and the
+// user has no way to tell a typo from an HA that isn't ready. Throttled, because a failing
+// dashboard re-fails on every registry event. Best-effort: never let this break a build.
+async function logAvailableDashboards(rpc) {
+  try {
+    const list = await rpc({ type: 'lovelace/dashboards/list' });
+    const paths = (Array.isArray(list) ? list : []).map((d) => d.url_path).filter(Boolean);
+    // The default dashboard has a null url_path and is reachable as `lovelace`.
+    logThrottled('dash-list', `  dashboards on this HA: ${['lovelace', ...paths].join(', ')}`);
+    logThrottled('dash-hint', '  set the `dashboards` option to the url_path values above (Settings -> Dashboards)');
+  } catch (e) {
+    logThrottled('dash-list-fail', `  (could not list available dashboards: ${e.message})`);
+  }
+}
+
 // Build the union allowlist over all configured dashboards using an authed rpc().
 async function buildAllow(rpc) {
   const states = await rpc({ type: 'get_states' });
@@ -183,13 +205,17 @@ async function buildAllow(rpc) {
       set.forEach((e) => union.add(e));
     } catch (e) { failed++; log(`  ${p}: FAILED ${e.message}`); }
   }
+  // Any failure at all is worth naming the alternatives for: `config_not_found` means the
+  // url_path simply isn't a dashboard on this instance, and the fix is always "look at what
+  // is actually there". Cheap, and it turns a repeating FAILED line into a self-answering one.
+  if (failed) await logAvailableDashboards(rpc);
   // A single dashboard failing is a config error (a typo'd url_path) and must not stop the
   // others from being served. EVERY dashboard failing is something else: an HA that is up
   // enough to authenticate but not yet to serve lovelace — precisely what a core restart
   // looks like from here. Bail so the caller retries, rather than committing an empty
   // allowlist that nothing would rebuild (no dashboard edit follows a restart).
   if (DASH_PATHS.length && failed === DASH_PATHS.length) {
-    throw new Error(`no dashboard config available yet (all ${failed} failed) — HA not ready`);
+    throw new Error(`no dashboard config available yet (all ${failed} failed) — HA not ready, or none of these url_paths exist`);
   }
   const baseN = union.size;
   ALWAYS.forEach((r) => {
@@ -368,12 +394,14 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
   });
   if (req.url.startsWith('/api/websocket')) {
-    // No allowlist yet (HA still booting) — refuse rather than inject an empty one, which
-    // would render every card unavailable until someone reloads the kiosk by hand. The HA
-    // frontend treats this as an ordinary disconnect and keeps retrying, so the dashboard
-    // heals by itself once HA is back.
-    if (STRIP && !ALLOW_READY) {
-      logThrottled('not-ready', 'refusing /api/websocket: allowlist not built yet (waiting for HA)');
+    // No USABLE allowlist — either none built yet (HA still booting) or one that came back
+    // empty (every configured dashboard missing). Refusing is not just about cards showing
+    // "unavailable": HA reads `set(msg["entity_ids"]) or None`, so forwarding an empty
+    // entity_ids means NO filter, and the proxy would relay the entire firehose it exists to
+    // prevent — enough to OOM it on a large instance. The frontend treats a refused upgrade
+    // as an ordinary disconnect and retries, so kiosks heal once the allowlist is real.
+    if (STRIP && (!ALLOW_READY || !ALLOW.size)) {
+      logThrottled('not-ready', `refusing /api/websocket: ${ALLOW_READY ? 'allowlist is EMPTY — check the `dashboards` option' : 'allowlist not built yet (waiting for HA)'}`);
       // end(), not write()+destroy(): destroy() gives no flush guarantee, so the 503 could be
       // discarded and the client would see a bare connection drop instead.
       try {
@@ -404,6 +432,13 @@ function bridge(browserWs) {
     try { m = JSON.parse(s); } catch { return toHA(s); }
     if (STRIP && m && m.type === 'get_states') getStatesIds.add(m.id);
     if (STRIP && m && m.type === 'subscribe_entities' && !m.entity_ids) {
+      // Belt-and-braces to the upgrade gate: an empty entity_ids is NOT "subscribe to
+      // nothing", it's "no filter" (HA: `set(msg["entity_ids"]) or None`). Sending one would
+      // invert the add-on's entire purpose, so drop the connection instead.
+      if (!ALLOW.size) {
+        logThrottled('empty-allow', 'ERROR: refusing subscribe_entities — the allowlist is empty, and forwarding that would stream EVERY entity. Check the `dashboards` option.');
+        return close();
+      }
       m.entity_ids = [...ALLOW];           // HA now streams only the allowlist
       subEntityIds.add(m.id);              // remember it, to defensively re-filter its events
       s = JSON.stringify(m);

@@ -129,6 +129,15 @@ HA_TOKEN="<token>" HA_BASE="http://homeassistant.mgmt:8123" \
   when EVERY dashboard config fails so the caller retries. One dashboard failing must still
   be tolerated — that's a typo'd `url_path`. Covered by "a half-started HA never shrinks the
   allowlist".
+- **An EMPTY allowlist is dangerous, not inert (0.2.3) — the most important invariant here.**
+  HA parses `set(msg["entity_ids"]) or None`, so an empty `entity_ids` means **no filter**,
+  not "no entities". Forwarding one makes the proxy relay the whole firehose it exists to
+  prevent; on the 3,600-entity instance that OOM'd the add-on at the 2 GB heap limit in ~30s,
+  in a Supervisor restart loop. Two guards: the upgrade gate refuses `/api/websocket` when
+  `!ALLOW.size`, and `bridge()` drops the connection rather than send an empty `entity_ids`.
+  Never "optimize" either away. Triggered in the field by `config.yaml` shipping the author's
+  own dashboards as the `dashboards` default — a reinstall resets options to defaults, so
+  every dashboard 404s and the allowlist comes back empty. Default is now `[]`.
 - **Test-harness invariants worth keeping:** the mock's `close()` must destroy every accepted
   socket (`state.sockets`), not just the ws/upgrade bookkeeping — `server.close()` waits on
   connections nothing else tracks and hangs forever instead of failing. And `waitForLog` must
