@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.2.3 — 2026-07-29
+
+**An empty allowlist is no longer forwarded as "no filter".** Found the hard way on a live
+instance: HA reads `set(msg["entity_ids"]) or None`, so an *empty* `entity_ids` doesn't mean
+"subscribe to nothing" — it means **no filter at all**. Any condition that produced an empty
+allowlist therefore inverted the add-on's entire purpose, relaying every entity on the
+instance until the process hit the 2 GB heap limit and the Supervisor restarted it, over and
+over.
+
+The condition that triggered it was a plain misconfiguration, made likely by this add-on's
+own defaults:
+
+- **`dashboards` no longer defaults to the author's own dashboards** (`fridge-status`,
+  `home-status`, `dashboard-deck`). On anyone else's instance those resolve to nothing, so a
+  fresh install — or a reinstall, which resets options to their defaults — went straight to
+  the empty-allowlist firehose. The default is now `[]`.
+- **`/api/websocket` is refused whenever the allowlist is empty**, not just before the first
+  build, with the reason named in the log. A second guard in the relay drops the connection
+  rather than ever sending an empty `entity_ids`.
+- **A failed dashboard fetch now logs the dashboards that *do* exist**, so
+  `config_not_found` answers its own question instead of repeating forever.
+- **No dashboards configured no longer exits** (that just moved the restart loop into the
+  Supervisor). The add-on stays up, refuses to strip, and says which option to set.
+
+The rest is follow-up hardening to 0.2.2, from a review pass before sending the fix upstream.
+A restarting HA does not come back all at once, and 0.2.2 still handled the in-between states
+badly:
+
+- **A rebuild after reconnect now merges instead of replacing.** Core answers `auth_ok` and
+  `get_states` before lovelace serves configs and before the state machine has finished
+  loading, so a rebuild in that window legitimately comes back short — and since no dashboard
+  edit follows a restart, nothing would ever rebuild it. Cards would have stayed "unavailable"
+  indefinitely. Over-including is harmless by design here; under-including breaks cards. An
+  actual dashboard/registry edit still replaces, so removals still take effect.
+- **`buildAllow()` bails when *every* dashboard config fails** — an HA that authenticates but
+  isn't serving lovelace yet — so the caller retries instead of committing an empty allowlist.
+  A *single* dashboard failing is still tolerated: that's a typo'd `url_path`, and it must not
+  stop the others from being served.
+- **A wedged HA is covered too**: the control connection has a handshake timeout, so a core
+  that accepts the TCP connection but never completes the ws handshake still triggers a
+  reconnect rather than hanging silently.
+- **A misconfiguration no longer hides.** Never exiting means a host that genuinely can't be
+  resolved would look like a healthy add-on that is merely waiting. After six failed attempts
+  the log now names the `ha_base` / `allow_ws_url` options, DNS errnos are excluded from the
+  process-level guard, and a malformed `allow_ws_url` exits with a message instead of a stack.
+- **`auth_invalid` retries on a ≥60s floor.** In dev/CLI mode the control connection
+  authenticates against HA directly, and a faster retry loop would walk into HA's
+  `login_attempts_threshold` / `ip_ban`.
+- The `503` sent while the allowlist is still building uses `end()` rather than
+  `write()`+`destroy()`, which gave no flush guarantee — the client could see a bare
+  connection drop instead of the status.
+
+Test suite: `waitForLog` never cleared its reject timer on success, pinning the event loop for
+the full timeout; and the mock's `close()` only tore down sockets in its own bookkeeping, so a
+connection it didn't track made `server.close()` wait forever. Together these took the suite
+from ~45s to ~11s and removed a real hang. 42/42 pass.
+
 ## 0.2.2 — 2026-07-29
 
 **Survive a Home Assistant restart.** Rebooting HA killed the add-on and left it in a
